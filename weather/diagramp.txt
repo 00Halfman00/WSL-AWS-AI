@@ -1,0 +1,137 @@
+Orchestration diagram (what each piece does)
+cdk deploy (your AWS_PROFILE + region)
+        |
+        v
++-------------------------+
+|        CDK App          |  app.py
+|  (entrypoint / config)  |  decides which stacks exist
++-----------+-------------+
+            |
+            v
++-------------------------+
+|    WeatherAppStack      |  weather_app/stack.py
+| (composition root /     |  wires constructs together
+|  orchestration)         |
++-----------+-------------+
+            |
+            | instantiates
+            v
+   +-------------------+                 +-------------------+
+   |      Backend      |                 |      Frontend     |
+   | (service construct|                 | (UI construct)    |
+   |  owns backend     |                 | owns frontend     |
+   |  resources)       |                 | resources)        |
+   +---------+---------+                 +---------+---------+
+             |                                     ^
+             | exposes                             |
+             | public interface                    | consumes via DI
+             | backend.domain_name                 | backend_endpoint=...
+             v                                     |
+   (a token / CFN attribute) ----------------------+
+   e.g. api domain, ALB DNS, API GW URL, etc.
+            |
+            | WeatherAppStack publishes
+            v
++-------------------------+
+| CloudFormation Output   |  CfnOutput("FrontendURL")
+|  FrontendURL =          |  "https://{frontend.domain_name}"
+|  https://<frontend>     |
++-----------+-------------+
+            |
+            | you read it after deploy
+            v
+        Browser/User
+            |
+            | runtime HTTP
+            v
+  https://<frontend.domain_name>   (CloudFront/S3/etc.)
+            |
+            | frontend JS calls API using injected endpoint
+            v
+  https://<backend.domain_name>    (API/LB/Lambda URL/etc.)
+
+
+What each “mechanism” is responsible for
+
+app.py (CDK App): chooses what stacks exist and (optionally) what account/region they target.
+WeatherAppStack: wires big building blocks together (creates Backend, passes its endpoint into Frontend, publishes the entry URL).
+Backend construct: creates backend infrastructure and exposes domain_name as its “public interface”.
+Frontend construct: creates hosting and uses backend_endpoint to configure the UI so it knows where to send API calls.
+CfnOutput: convenience “printout” so humans/tools can discover the deployed frontend URL.
+CloudFormation: only deploys the graph; it’s not in the runtime request path.
+
+If you want, I can refine the boxes to match the actual atoms in your repo (e.g., CloudFront vs Lambda URL vs API Gateway) by looking at weather_app/frontend/infra.py and weather_app/backend/infra.py.
+
+--------------------------------------------------------------------------------------------------
+
+The exact AWS resources they create (CloudFront/S3/API Gateway/Lambda/etc.) and redraw the diagram with those concrete atoms and the specific values being passed between constructs.
+
+More detailed graph (with the actual atoms in Backend and Frontend)
+WeatherAppStack (Stack / composition root)
+|
+|-- backend = Backend(self, "Backend")  (Construct)
+|    |
+|    |-- StateBucket (aws_s3.Bucket)
+|    |     - used for app state; name injected into Lambda env var STATE_BUCKET
+|    |
+|    |-- WeatherBackend (aws_lambda.DockerImageFunction)
+|    |     - image built from weather_app/backend/src/Dockerfile
+|    |     - env: MODEL_ID, AWS_LWA_INVOKE_MODE, STATE_BUCKET=<StateBucket.bucket_name>
+|    |
+|    |-- Permissions wiring
+|    |     - StateBucket.grant_read_write(fn)  (creates/attaches IAM policy for S3)
+|    |     - fn.add_to_role_policy(...)        (Bedrock InvokeModel* on "*")
+|    |
+|    |-- fn_url = fn.add_function_url(...)
+|    |     - public HTTPS endpoint, RESPONSE_STREAM, CORS "*"
+|    |
+|    |-- backend.endpoint   = fn_url.url
+|    |-- backend.domain_name = Fn.select(2, Fn.split("/", backend.endpoint))
+|          (extracts just the host part from "https://<host>/<path>")
+|
+|-- frontend = Frontend(self, "Frontend", backend_endpoint=backend.domain_name)  (Construct)
+     |
+     |-- FrontendBucket (aws_s3.Bucket)
+     |     - hosts static UI assets (HTML/JS/CSS)
+     |
+     |-- FrontendDeployment (aws_s3_deployment.BucketDeployment)
+     |     - uploads local folder weather_app/frontend/src → FrontendBucket during deploy
+     |
+     |-- s3_origin = S3BucketOrigin.with_origin_access_control(FrontendBucket, ...)
+     |     - CloudFront can read/list the bucket; users cannot directly hit S3
+     |
+     |-- origin_request_policy (aws_cloudfront.OriginRequestPolicy)
+     |     - forwards cookies (metadata) when CloudFront calls the backend origin
+     |
+     |-- backend_origin = HttpOrigin(domain_name=backend_endpoint, timeouts...)
+     |     - points CloudFront at the backend’s Lambda Function URL *domain*
+     |
+     |-- Distribution (aws_cloudfront.Distribution)
+     |     - default_root_object = index.html
+     |     - default_behavior:      "/"      → S3 origin (static UI)
+     |     - additional_behaviors:  "/chat"  → backend_origin (HttpOrigin)
+     |                               - ALLOW_ALL methods
+     |                               - caching disabled (important for streaming)
+     |
+     |-- frontend.domain_name = distribution.distribution_domain_name
+|
+|-- CfnOutput("FrontendURL") = "https://{frontend.domain_name}"
+The runtime request routing (what happens when you use the app)
+Browser/User
+  |
+  | GET https://<cloudfront_distribution_domain>/        → CloudFront → S3 (serves UI)
+  |
+  | POST/GET https://<cloudfront_distribution_domain>/chat
+  |        → CloudFront behavior "/chat"
+  |        → HttpOrigin( backend.domain_name )
+  |        → Lambda Function URL → Lambda container → (Bedrock + S3 state bucket)
+
+
+Key “wiring mechanisms” you’re trying to name
+
+Composition root: WeatherAppStack is where the system is assembled.
+Dependency Injection: backend.domain_name is injected into Frontend(... backend_endpoint=...).
+CFN token plumbing: backend.domain_name is not a literal string at synth-time; it’s a CloudFormation expression (Fn.split/Fn.select) that resolves at deploy-time.
+Edge routing: CloudFront additional_behaviors is the “switchboard” that routes /chat to the backend and everything else to the static site.
+
+If you want, I can redraw this same graph as a construct tree (how CDK scopes/parents resources: Stack → Backend → Bucket/Lambda, Stack → Frontend → Bucket/Distribution, etc.), which is another useful way to visualize orchestration.

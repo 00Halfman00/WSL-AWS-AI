@@ -1,0 +1,10 @@
+[project]
+name = "weather"
+version = "0.1.0"
+description = "tech stack: cdk, lambda, docker, fastAPI, and bedrock, weather"
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+    "aws-cdk-lib==2.198.0",
+    "constructs>=10.0.0,<11.0.0",
+]
